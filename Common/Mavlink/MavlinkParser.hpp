@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <span>
 #include <vector>
+#include <map>
+#include <utility>
 #include "ardupilotmega/mavlink.h"
 
 /**
@@ -48,12 +50,30 @@ public:
      */
     uint64_t badCrcCount() const noexcept { return m_badCrcCount; }
 
+    /**
+     * @brief Returns the number of messages missing from the senders' sequences.
+     * @return Count of messages that never arrived intact.
+     *
+     * Every sender numbers its messages 0-255, wrapping around. A hole in that
+     * numbering is the only way to see datagrams lost on a UDP link. Senders are
+     * tracked separately by (sysid, compid).
+     *
+     * @note A frame rejected by the CRC check also used up a sequence number, so
+     *       it is counted here as well as in badCrcCount().
+     * @note A jump backwards (sender reboot, reordered message) is treated as a
+     *       resync and counts nothing, so one reordered message cannot show up
+     *       as 255 losses.
+     */
+    uint64_t lostMessages() const noexcept { return m_lostMessages; }
+
 private:
 
     mavlink_message_t m_message{};  ///< Frame being assembled, kept between feed() calls
     mavlink_status_t m_status{};    ///< Framing state machine, kept between feed() calls
     uint64_t m_droppedBytes{};      ///< See droppedBytes()
     uint64_t m_badCrcCount{};       ///< See badCrcCount()
+    uint64_t m_lostMessages{};      ///< See lostMessages()
+    std::map<std::pair<uint8_t, uint8_t>, uint8_t> m_senderSeq; ///< Last seq accepted from each (sysid, compid)
 };
 
 #endif // MAVLINK_PARSER_HPP

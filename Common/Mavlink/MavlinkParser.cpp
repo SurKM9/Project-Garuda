@@ -31,6 +31,29 @@ std::vector<mavlink_message_t> MavlinkParser::feed(std::span<const uint8_t> byte
             {
                 // Copy now: rx is overwritten when the next frame in this chunk completes
                 result.push_back(rx);
+
+                // Each sender has its own sequence counter, so gaps are tracked per (sysid, compid).
+                // find() rather than operator[]: an unknown sender must not get a fake "last seq 0".
+                const auto key = std::make_pair(rx.sysid, rx.compid);
+                auto it = m_senderSeq.find(key);
+                if(it != m_senderSeq.end())
+                {
+                    // uint8_t arithmetic wraps modulo 256, so 255 -> 0 needs no special case
+                    const uint8_t last = it->second;
+                    const uint8_t expected = static_cast<uint8_t>(last + 1);
+                    const uint8_t gap = static_cast<uint8_t>(rx.seq - expected);
+
+                    // Read as signed: 1..127 means the sequence moved forward past lost messages,
+                    // 128..255 means it went backwards (reboot, reordering), which is a resync, not a loss
+                    if(static_cast<int8_t>(gap) > 0)
+                    {
+                        m_lostMessages += gap;
+                    }
+                }
+
+                // Always store: the first message from a sender sets its baseline, and after a resync
+                // the next message is compared against the new position
+                m_senderSeq[key] = rx.seq;
                 break;
             }
             case MAVLINK_FRAMING_BAD_CRC:

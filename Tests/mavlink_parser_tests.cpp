@@ -1,7 +1,27 @@
+#include <cstdint>
 #include <gtest/gtest.h>
 #include <iterator>
 #include <algorithm>
 #include "MavlinkParser.hpp"
+
+// pack() takes seq from a global per-channel counter, so set that counter first to control it.
+// Patching msg.seq after packing would not work: the CRC covers the header and the frame would be rejected.
+static mavlink_message_t attitudeWithSeq(uint8_t sysid, uint8_t compid, uint8_t seq)
+{
+    mavlink_get_channel_status(MAVLINK_COMM_0)->current_tx_seq = seq;
+    mavlink_message_t msg;
+    mavlink_msg_attitude_pack(sysid, compid, &msg, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    return msg;
+}
+
+// Feeds msg as one datagram. The ASSERT guards the sequence tests: a frame the parser
+// silently dropped would leave lostMessages() at 0 and let a test pass without testing anything.
+static void feedMessage(MavlinkParser& parser, const mavlink_message_t& msg)
+{
+    uint8_t buffer[MAVLINK_MAX_PACKET_LEN] = {};
+    const uint16_t len = mavlink_msg_to_send_buffer(buffer, &msg);
+    ASSERT_EQ(parser.feed(std::span<const uint8_t>(buffer, len)).size(), 1u);
+}
 
 // One complete frame in one chunk decodes to exactly one message
 TEST(MavlinkParserTests, SingleFrameYieldsOneMessage)
@@ -136,4 +156,59 @@ TEST(MavlinkParserTests, CorruptedFrameIsCountedAsBadCrc)
     // The rejected frame's bytes must not also be counted as noise
     EXPECT_EQ(parser.droppedBytes(), 0u);
     EXPECT_EQ(parser.badCrcCount(), 1u);
+}
+
+// A sender counting up one by one has lost nothing; the first message only sets the baseline
+TEST(MavlinkParserTests, ConsecutiveSequenceHasNoLoss)
+{
+    MavlinkParser parser;
+    feedMessage(parser, attitudeWithSeq(1, 1, 10));
+    feedMessage(parser, attitudeWithSeq(1, 1, 11));
+    feedMessage(parser, attitudeWithSeq(1, 1, 12));
+
+    EXPECT_EQ(parser.lostMessages(), 0u);
+}
+
+// Lost UDP datagrams leave a hole in the numbering: 10 then 13 means 11 and 12 never arrived
+TEST(MavlinkParserTests, SkippedSequenceCountsLoss)
+{
+    MavlinkParser parser;
+    feedMessage(parser, attitudeWithSeq(1, 1, 10));
+    feedMessage(parser, attitudeWithSeq(1, 1, 13));
+
+    EXPECT_EQ(parser.lostMessages(), 2u);
+}
+
+// seq is one byte and wraps 255 -> 0: 254 then 2 means 255, 0 and 1 never arrived
+TEST(MavlinkParserTests, SequenceWrapAroundCountsLoss)
+{
+    MavlinkParser parser;
+    feedMessage(parser, attitudeWithSeq(1, 1, 254));
+    feedMessage(parser, attitudeWithSeq(1, 1, 2));
+
+    EXPECT_EQ(parser.lostMessages(), 3u);
+}
+
+// A backward jump (sender reboot, reordered message) is a resync, not 205 losses;
+// the next message must then be judged against the new position
+TEST(MavlinkParserTests, BackwardJumpResyncsWithoutLoss)
+{
+    MavlinkParser parser;
+    feedMessage(parser, attitudeWithSeq(1, 1, 100));
+    feedMessage(parser, attitudeWithSeq(1, 1, 50));
+    feedMessage(parser, attitudeWithSeq(1, 1, 52));
+
+    EXPECT_EQ(parser.lostMessages(), 1u);
+}
+
+// Every (sysid, compid) has its own counter: another component's seq must not
+// be compared against the autopilot's
+TEST(MavlinkParserTests, SendersAreTrackedIndependently)
+{
+    MavlinkParser parser;
+    feedMessage(parser, attitudeWithSeq(1, 1, 10));
+    feedMessage(parser, attitudeWithSeq(1, 100, 200));
+    feedMessage(parser, attitudeWithSeq(1, 1, 11));
+
+    EXPECT_EQ(parser.lostMessages(), 0u);
 }
