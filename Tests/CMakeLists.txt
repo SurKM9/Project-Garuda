@@ -35,6 +35,7 @@ target_link_libraries(run_tests
     UAV_Common
     mavlink_headers
     garuda_mavlink
+    garuda_warnings
 )
 
 # This tells CMake to 'discover' the tests inside the executable

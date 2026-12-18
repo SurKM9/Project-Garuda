@@ -46,4 +46,5 @@ target_link_libraries(DashboardApp
         Qt6::Widgets
         Qt6::Location
         Qt6::Positioning
+        garuda_warnings
 )

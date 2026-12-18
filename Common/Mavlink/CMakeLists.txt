@@ -17,3 +17,4 @@ target_include_directories(mavlink_headers SYSTEM INTERFACE ${mavlink_SOURCE_DIR
 add_library(garuda_mavlink STATIC MavlinkParser.cpp)
 target_include_directories(garuda_mavlink PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(garuda_mavlink PUBLIC mavlink_headers)
+target_link_libraries(garuda_mavlink PRIVATE garuda_warnings)

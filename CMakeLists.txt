@@ -14,6 +14,10 @@ if(CMAKE_EXPORT_COMPILE_COMMANDS)
     )
 endif()
 
+# Warning policy for our own code only; third-party targets (googletest) don't link this
+add_library(garuda_warnings INTERFACE)
+target_compile_options(garuda_warnings INTERFACE -Wall -Wextra -Wimplicit-fallthrough)
+
 # Define where our sub-projects are
 # Add a toggle option (default to ON for your local ThinkPad work)
 option(BUILD_DASHBOARD "Build the Qt Dashboard" ON)

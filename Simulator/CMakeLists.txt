@@ -19,6 +19,7 @@ endif()
 target_link_libraries(UAV_Simulator
     PRIVATE
         UAV_Common
+        garuda_warnings
 )
 
 set_target_properties(UAV_Simulator PROPERTIES OUTPUT_NAME "drone_sim")
