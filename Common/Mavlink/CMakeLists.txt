@@ -14,7 +14,7 @@ target_include_directories(mavlink_headers SYSTEM INTERFACE ${mavlink_SOURCE_DIR
 
 # Ground station MAVLink code. Must stay Qt-free so CI (built without the Dashboard) can test it.
 # mavlink_headers is PUBLIC because MavlinkParser.hpp exposes MAVLink types.
-add_library(garuda_mavlink STATIC MavlinkParser.cpp)
+add_library(garuda_mavlink STATIC MavlinkParser.cpp MavlinkLink.cpp)
 target_include_directories(garuda_mavlink PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(garuda_mavlink PUBLIC mavlink_headers)
 target_link_libraries(garuda_mavlink PRIVATE garuda_warnings)

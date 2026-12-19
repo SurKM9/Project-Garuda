@@ -20,6 +20,7 @@ add_executable(run_tests
     ../Simulator/FlightController.cpp
     mavlink_parsing_tests.cpp
     mavlink_parser_tests.cpp
+    mavlink_link_tests.cpp
 )
 
 # Ensure the tests can find the Simulator headers
