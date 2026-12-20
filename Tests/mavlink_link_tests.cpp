@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include <chrono>
 #include <future>
+#include <memory>
+#include <thread>
 #include <arpa/inet.h>    // htons, htonl
 #include <netinet/in.h>   // sockaddr_in, INADDR_LOOPBACK
 #include <sys/socket.h>   // socket, sendto
@@ -52,4 +54,25 @@ TEST(MavlinkLinkTests, ReceivesFrameSentOverLoopback)
     // A broken link fails after one second instead of hanging the whole test run
     ASSERT_EQ(future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
     EXPECT_EQ(future.get().msgid, MAVLINK_MSG_ID_HEARTBEAT);
+}
+
+// Destroying an idle link must return promptly: its thread sits in poll() and has to notice the stop request.
+// The link is destroyed on a detached helper thread, so a hanging destructor fails the test instead of hanging the run.
+TEST(MavlinkLinkTests, StopsWithoutHanging)
+{
+    // On the heap so ownership can move to the helper thread; no datagrams are sent, the worst case for shutdown
+    auto link = std::make_unique<MavlinkLink>(0, [](const mavlink_message_t&) {});
+
+    std::promise<void> destroyed;
+    auto done = destroyed.get_future();
+
+    // The promise is moved in, not captured by reference: if the test gives up first, a stuck thread
+    // must not touch a dead object. std::thread + detach() rather than jthread, which would join and hang too.
+    // (std::async would not help either: its future blocks in its destructor until the task finishes.)
+    std::thread([l = std::move(link), p = std::move(destroyed)]() mutable {
+        l.reset();          // runs ~MavlinkLink() on this thread
+        p.set_value();
+    }).detach();
+
+    ASSERT_EQ(done.wait_for(std::chrono::seconds(1)), std::future_status::ready);
 }
