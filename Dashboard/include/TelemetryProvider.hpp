@@ -9,16 +9,19 @@
 #include <QObject>
 #include <QThread>
 #include <atomic>
+#include <memory>
 #include "TelemetryData.hpp"
 #include "SpscQueue.hpp"
+#include "MavlinkLink.hpp"
 
 /**
  * @class TelemetryProvider
- * @brief A thread-safe provider that manages a UDP receiver and emits Qt signals.
+ * @brief Bridges live MAVLink telemetry from the autopilot to the QML UI.
  *
- * Runs a background worker thread to listen for TelemetryPacket structures over UDP
- * and uses a mutex to prevent race conditions during UI updates. Exposes telemetry
- * values as QML-bindable properties and provides sendCommand() for GCS control input.
+ * Owns a MavlinkLink listening on the telemetry port (14550 for SITL). Its receive
+ * thread decodes the messages the Dashboard shows into a TelemetryPacket snapshot and
+ * hands it to the Qt main thread through a lock-free SPSC queue. Exposes the values
+ * as QML-bindable properties and provides sendCommand() for GCS control input.
  */
 class TelemetryProvider : public QObject
 {
@@ -266,22 +269,26 @@ private slots:
     /**
      * @brief Drains the SPSC queue on the Qt main thread and emits change signals.
      *
-     * Called via QMetaObject::invokeMethod (QueuedConnection) from the worker thread
-     * each time a packet is pushed. Runs entirely on the Qt main thread — no mutex needed.
+     * Called via QMetaObject::invokeMethod (QueuedConnection) from the link's receive thread
+     * each time a snapshot is pushed. Runs entirely on the Qt main thread — no mutex needed.
      */
     void processQueue();
 
 private:
 
     /**
-     * @brief Entry point for the background worker thread. Blocks on UDP recvfrom.
+     * @brief Folds one MAVLink message into m_rxState and queues a snapshot for the UI.
+     *
+     * Runs on the MavlinkLink receive thread, not the Qt thread: deliberately a plain
+     * function, not a slot, so it never touches m_latest or any QObject state directly.
      */
-    void runReceiver();    
+    void onMavlinkMessage(const mavlink_message_t& msg);
 
-    TelemetryPacket                 m_latest;
-    SpscQueue<TelemetryPacket, 4>   m_queue;
-    std::atomic<bool>               m_running{false};
-    std::thread                     m_workerThread;
+    // {} zero-initialises the packets: without it every field holds garbage until its message arrives
+    TelemetryPacket                 m_latest{};     ///< Shown values; Qt main thread only
+    TelemetryPacket                 m_rxState{};    ///< Values being assembled; receive thread only
+    SpscQueue<TelemetryPacket, 4>   m_queue;        ///< The only bridge between the two threads
+    std::unique_ptr<MavlinkLink>    m_link;         ///< Created in start(), destroyed in stop(); after the members its callback uses
     std::string                     m_droneIp{"127.0.0.1"};
     uint16_t                        m_commandPort{5000};
     uint16_t                        m_telemetryPort{5001};

@@ -15,7 +15,7 @@
 struct GarudaConfig {
     std::string gcs_ip         = "127.0.0.1"; ///< IP address of the Ground Control Station
     std::string drone_ip       = "127.0.0.1"; ///< IP address of the Simulator (drone)
-    uint16_t    telemetry_port = 5001;        ///< UDP port the GCS listens on for telemetry
+    uint16_t    telemetry_port = 14550;       ///< UDP port the GCS listens on for MAVLink (MAVProxy's default --out)
     uint16_t    command_port   = 5000;        ///< UDP port the Simulator listens on for commands
 };
 

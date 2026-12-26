@@ -7,59 +7,23 @@
 
 TelemetryProvider::TelemetryProvider(QObject *parent) : QObject(parent) {}
 
-TelemetryProvider::~TelemetryProvider() { stop(); }
-
-void TelemetryProvider::start() {
-    m_running = true;
-    m_workerThread = std::thread(&TelemetryProvider::runReceiver, this);
+TelemetryProvider::~TelemetryProvider()
+{
+    stop();
 }
 
-void TelemetryProvider::stop() {
-    m_running = false;
-    if (m_workerThread.joinable()) {
-        m_workerThread.join();
-    }
+void TelemetryProvider::start()
+{
+    // Constructing the link binds the port and starts its receive thread; it throws
+    // std::system_error if the port is taken (e.g. another GCS already listens on 14550)
+    m_link = std::make_unique<MavlinkLink>(m_telemetryPort,
+        [this](const mavlink_message_t& msg) { onMavlinkMessage(msg); });
 }
 
-void TelemetryProvider::runReceiver() {
-    // 1. Setup the raw socket (Same as you had)
-    int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
-
-    // timer for periodic waking of socket
-    struct timeval tv;
-    tv.tv_sec = 0;
-    tv.tv_usec = 500000; // 500ms timeout
-    setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    struct sockaddr_in servaddr;
-    std::memset(&servaddr, 0, sizeof(servaddr));
-    servaddr.sin_family = AF_INET;
-    servaddr.sin_addr.s_addr = INADDR_ANY;
-    servaddr.sin_port = htons(m_telemetryPort);
-
-    if (bind(sockfd, (const struct sockaddr *)&servaddr, sizeof(servaddr)) < 0) {
-        perror("Bind failed");
-        return;
-    }
-
-    // Temporary buffer to hold the incoming raw bytes
-    TelemetryPacket buffer;
-
-    while (m_running) {
-        // 2. Receive the data
-        // recvfrom returns the number of bytes received
-        ssize_t n = recvfrom(sockfd, &buffer, sizeof(buffer), 0, nullptr, nullptr);
-
-        // 3. Size check
-        // If recvfrom timed out, n will be -1.
-        // The loop will simply restart and check m_running
-        if (n == sizeof(TelemetryPacket)) {
-            m_queue.push(buffer);
-            // Ask the Qt main thread to drain the queue - QueuedConnection crosses the thread boundary
-            QMetaObject::invokeMethod(this, "processQueue", Qt::QueuedConnection);
-        }
-    }
-    close(sockfd);
+void TelemetryProvider::stop()
+{
+    // Destroying the link stops and joins its thread, so no callback can run after this
+    m_link.reset();
 }
 
 void TelemetryProvider::sendCommand(int type, float param) {
@@ -121,4 +85,77 @@ void TelemetryProvider::processQueue()
         if (voltChanged) emit batteryVoltageChanged();
         if (modeChanged) emit flightModeChanged();
     }
+}
+
+void TelemetryProvider::onMavlinkMessage(const mavlink_message_t& msg)
+{
+    switch(msg.msgid)
+    {
+        // MAVLink sends compact units; the Dashboard shows readable ones
+        case MAVLINK_MSG_ID_ATTITUDE:
+        {
+            mavlink_attitude_t att;
+            mavlink_msg_attitude_decode(&msg, &att);
+            m_rxState.roll  = att.roll  * 180.0f / M_PI;
+            m_rxState.pitch = att.pitch * 180.0f / M_PI;
+            // Yaw arrives as -180..180; the compass rose expects 0..360
+            float yaw = att.yaw * 180.0f / M_PI;
+            m_rxState.yaw = yaw < 0.0f ? yaw + 360.0f : yaw;
+            break;
+        }
+        case MAVLINK_MSG_ID_GLOBAL_POSITION_INT:
+        {
+            mavlink_global_position_int_t pos;
+            mavlink_msg_global_position_int_decode(&msg, &pos);
+            // Degrees * 1e7 as integers; relative_alt is millimetres above the takeoff point
+            // (alt would be above sea level, ~584 m at SITL's default location)
+            m_rxState.latitude  = pos.lat / 1e7f;
+            m_rxState.longitude = pos.lon / 1e7f;
+            m_rxState.altitude  = pos.relative_alt / 1000.0f;
+            break;
+        }
+        case MAVLINK_MSG_ID_VFR_HUD:
+        {
+            mavlink_vfr_hud_t hud;
+            mavlink_msg_vfr_hud_decode(&msg, &hud);
+            // TelemetryPacket::velocity means vertical speed, which is exactly climb
+            m_rxState.velocity = hud.climb;
+            break;
+        }
+        case MAVLINK_MSG_ID_SYS_STATUS:
+        {
+            mavlink_sys_status_t sys;
+            mavlink_msg_sys_status_decode(&msg, &sys);
+            // Millivolts for the whole pack (~12.6 V for 3 cells in SITL, not one cell);
+            // battery_remaining is -1 when the autopilot doesn't know
+            m_rxState.battery_voltage = sys.voltage_battery / 1000.0f;
+            m_rxState.battery_pct = sys.battery_remaining < 0 ? 0 : sys.battery_remaining;
+            break;
+        }
+        case MAVLINK_MSG_ID_HEARTBEAT:
+        {
+            // Other components (MAVProxy, cameras, gimbals) send heartbeats too;
+            // only the autopilot's says whether the motors are armed
+            if(msg.compid != MAV_COMP_ID_AUTOPILOT1)
+            {
+                return;
+            }
+            mavlink_heartbeat_t hb;
+            mavlink_msg_heartbeat_decode(&msg, &hb);
+            // Bit 7 (128) of base_mode is the armed flag. The state drives which Dashboard
+            // buttons are enabled; "in the air" is approximated as more than 1 m above takeoff.
+            const bool armed = hb.base_mode & MAV_MODE_FLAG_SAFETY_ARMED;
+            if(!armed)                           m_rxState.state = FlightState::IDLE;
+            else if(m_rxState.altitude > 1.0f)   m_rxState.state = FlightState::FLYING;
+            else                                 m_rxState.state = FlightState::ARMED;
+            break;
+        }
+        default:
+            return;   // not a message the Dashboard shows
+    }
+
+    // Snapshot to the Qt thread. If the 4-slot queue is full the push is skipped;
+    // the next message, milliseconds later, carries newer state anyway.
+    m_queue.push(m_rxState);
+    QMetaObject::invokeMethod(this, "processQueue", Qt::QueuedConnection);
 }
