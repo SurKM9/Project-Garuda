@@ -10,6 +10,9 @@
 #include <functional>
 #include <stop_token>
 #include <thread>
+#include <mutex>
+#include <optional>
+#include <netinet/in.h>
 #include "MavlinkParser.hpp"
 
 /**
@@ -62,6 +65,16 @@ public:
      */
     uint16_t localPort() const noexcept { return m_localPort; }
 
+    /**
+     * @brief Returns the address the vehicle's telemetry comes from.
+     * @return The sender of the last datagram that held at least one valid
+     *         MAVLink message, in network byte order; empty until one arrives.
+     *
+     * Commands will be sent back to this address. Safe to call from any thread:
+     * the receive thread updates it under a mutex and this returns a copy.
+     */
+    std::optional<sockaddr_in> peer() const;
+
 private:
 
     void receiveLoop(std::stop_token stop);
@@ -70,6 +83,8 @@ private:
     uint16_t m_localPort{};         ///< See localPort()
     MessageHandler m_onMessage;     ///< Callback given at construction
     MavlinkParser m_parser;         ///< Only used by the receive thread
+    mutable std::mutex m_peerMutex;     ///< Guards m_peer; mutable so the const peer() can lock it
+    std::optional<sockaddr_in> m_peer;  ///< See peer(); written by the receive thread, read by any thread
     std::jthread m_thread;          ///< Declared last: everything the thread uses is constructed before it starts
 };
 

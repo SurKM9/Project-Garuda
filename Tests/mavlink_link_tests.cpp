@@ -76,3 +76,10 @@ TEST(MavlinkLinkTests, StopsWithoutHanging)
 
     ASSERT_EQ(done.wait_for(std::chrono::seconds(1)), std::future_status::ready);
 }
+
+// Before any datagram arrives there is nobody to send commands to
+TEST(MavlinkLinkTests, NoPeerBeforeFirstMessage)
+{
+    MavlinkLink link(0, [](const mavlink_message_t&) {});
+    EXPECT_FALSE(link.peer().has_value());
+}

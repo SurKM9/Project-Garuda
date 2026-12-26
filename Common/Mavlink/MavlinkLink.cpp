@@ -79,16 +79,42 @@ void MavlinkLink::receiveLoop(std::stop_token stop)
             continue;
         }
 
-        const ssize_t n = recvfrom(m_socket, buffer.data(), buffer.size(), 0, nullptr, nullptr);
+        // recvfrom() fills in who sent the datagram; senderLen goes in as the struct's size
+        // and comes back as the number of bytes actually written
+        sockaddr_in sender{};
+        socklen_t senderLen = sizeof(sender);
+        const ssize_t n = recvfrom(m_socket, buffer.data(), buffer.size(), 0,
+                                   reinterpret_cast<sockaddr*>(&sender), &senderLen);
         if(n <= 0)
         {
             continue;
         }
 
         // n > 0 here, so the cast to the unsigned size std::span expects is safe
-        for(const auto& msg : m_parser.feed(std::span<const uint8_t>(buffer.data(), static_cast<size_t>(n))))
+        const auto messages = m_parser.feed(std::span<const uint8_t>(buffer.data(),
+                                                            static_cast<size_t>(n)));
+
+        // Only a datagram with real MAVLink in it may set the peer: junk from another program
+        // must not redirect our commands, but a restarted SITL/MAVProxy (new source port) is followed.
+        // Updated before the callbacks so a callback that replies already sees the right address.
+        if(!messages.empty())
+        {
+            std::lock_guard lock(m_peerMutex);
+            m_peer = sender;
+        }
+
+        // Called with the lock released: a callback that calls peer() would otherwise deadlock
+        for(const auto& msg : messages)
         {
             m_onMessage(msg);
         }
     }
+}
+
+std::optional<sockaddr_in> MavlinkLink::peer() const
+{
+    // The copy is made in the return statement, before the lock is released at the closing brace,
+    // so the caller gets a consistent snapshot even while the receive thread updates m_peer
+    std::lock_guard lock(m_peerMutex);
+    return m_peer;
 }
