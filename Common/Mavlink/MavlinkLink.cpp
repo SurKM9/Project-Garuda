@@ -118,3 +118,25 @@ std::optional<sockaddr_in> MavlinkLink::peer() const
     std::lock_guard lock(m_peerMutex);
     return m_peer;
 }
+
+bool MavlinkLink::send(const mavlink_message_t& msg)
+{
+    // Through the locked getter: the receive thread may be updating the peer right now.
+    // Before the first telemetry arrives there is nobody to send to.
+    const auto dest = peer();
+    if(!dest)
+    {
+        return false;
+    }
+
+    uint8_t buffer[MAVLINK_MAX_PACKET_LEN];
+    const uint16_t len = mavlink_msg_to_send_buffer(buffer, &msg);
+
+    // sizeof(*dest) is the 16-byte sockaddr_in, not a pointer's size:
+    // a too-short address length would make sendto() fail with EINVAL
+    const ssize_t sent = sendto(m_socket, buffer, len, 0,
+                            reinterpret_cast<const sockaddr*>(&*dest), sizeof(*dest));
+
+    // UDP sends a datagram all or nothing, so anything but the full length is a failure
+    return sent == len;
+}

@@ -1,11 +1,11 @@
 #include "TelemetryProvider.hpp"
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <unistd.h>
 #include <QDebug>
 
-TelemetryProvider::TelemetryProvider(QObject *parent) : QObject(parent) {}
+TelemetryProvider::TelemetryProvider(QObject *parent) : QObject(parent)
+{
+    // QTimer fires on the thread that owns it (the Qt main thread), so every send stays on one thread
+    connect(&m_heartbeatTimer, &QTimer::timeout, this, &TelemetryProvider::sendHeartbeat);
+}
 
 TelemetryProvider::~TelemetryProvider()
 {
@@ -18,32 +18,49 @@ void TelemetryProvider::start()
     // std::system_error if the port is taken (e.g. another GCS already listens on 14550)
     m_link = std::make_unique<MavlinkLink>(m_telemetryPort,
         [this](const mavlink_message_t& msg) { onMavlinkMessage(msg); });
+
+    // 1 Hz is the MAVLink convention; ArduPilot treats a few missed beats as "GCS lost"
+    m_heartbeatTimer.start(1000);
 }
 
 void TelemetryProvider::stop()
 {
+    // Stop the timer first so no heartbeat fires while the link is being torn down
+    m_heartbeatTimer.stop();
+
     // Destroying the link stops and joins its thread, so no callback can run after this
     m_link.reset();
 }
 
-void TelemetryProvider::sendCommand(int type, float param) {
-
-    int sendSock = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in simAddr;
-    simAddr.sin_family = AF_INET;
-    simAddr.sin_port = htons(m_commandPort);
-    inet_pton(AF_INET, m_droneIp.c_str(), &simAddr.sin_addr);
-
-    CommandPacket cmd;
-    cmd.command_seq = 0;
-    cmd.type = static_cast<CommandType>(type);
-    cmd.reserved = 0;
-    cmd.param1 = param;
-
-    sendto(sendSock, &cmd, sizeof(cmd), 0, (struct sockaddr*)&simAddr, sizeof(simAddr));
-    close(sendSock);
-
-    qDebug() << "[GCS] Sent Command Type:" << type << "Param:" << param;
+void TelemetryProvider::sendCommand(int type, float param)
+{
+    switch(static_cast<CommandType>(type))
+    {
+        case CommandType::DISARM:
+            sendCommandLong(MAV_CMD_COMPONENT_ARM_DISARM, 0);
+            break;
+        case CommandType::ARM:
+            // GUIDED (custom mode 4) first: TAKEOFF is rejected in any other mode.
+            // ArduPilot handles the two commands in order, so no need to wait in between.
+            sendCommandLong(MAV_CMD_DO_SET_MODE, MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 4);
+            sendCommandLong(MAV_CMD_COMPONENT_ARM_DISARM, 1);
+            break;
+        case CommandType::TAKEOFF:
+            // Altitude goes in param7 (the "z" slot of COMMAND_LONG); only works on the ground
+            sendCommandLong(MAV_CMD_NAV_TAKEOFF, 0, 0, param);
+            break;
+        case CommandType::LAND:
+            // LAND is a flight mode (custom mode 9), not a command; it disarms itself on touchdown
+            sendCommandLong(MAV_CMD_DO_SET_MODE, MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 9);
+            break;
+        case CommandType::EMERGENCY_STOP:
+            // Kill switch: the magic value makes ArduPilot disarm even in the air, so the drone falls
+            sendCommandLong(MAV_CMD_COMPONENT_ARM_DISARM, 0, kForceArmDisarm);
+            break;
+        default:
+            // NONE or an unknown int from QML: send nothing
+            break;
+    }
 }
 
 int TelemetryProvider::flightState() const
@@ -158,4 +175,37 @@ void TelemetryProvider::onMavlinkMessage(const mavlink_message_t& msg)
     // the next message, milliseconds later, carries newer state anyway.
     m_queue.push(m_rxState);
     QMetaObject::invokeMethod(this, "processQueue", Qt::QueuedConnection);
+}
+
+void TelemetryProvider::sendHeartbeat()
+{
+    if(!m_link)
+    {
+        return;
+    }
+
+    mavlink_message_t msg;
+    // MAV_TYPE_GCS + MAV_AUTOPILOT_INVALID mark us as a ground station, not a vehicle;
+    // base/custom mode are 0 because a GCS has no flight mode
+    mavlink_msg_heartbeat_pack(kGcsSystemId, MAV_COMP_ID_MISSIONPLANNER, &msg, MAV_TYPE_GCS,
+                                    MAV_AUTOPILOT_INVALID, 0, 0, MAV_STATE_ACTIVE);
+
+    // Returns false until the first message tells us the peer's address; the next beat retries
+    m_link->send(msg);
+}
+
+void TelemetryProvider::sendCommandLong(uint16_t command, float p1, float p2, float p7)
+{
+    if(!m_link)
+    {
+        return;
+    }
+
+    mavlink_message_t msg;
+    // Target sysid 1 / compid 1 is the SITL autopilot. Confirmation 0 = first attempt;
+    // the ACK/retry step will bump it on resends.
+    mavlink_msg_command_long_pack(kGcsSystemId, MAV_COMP_ID_MISSIONPLANNER, &msg,
+                                1, MAV_COMP_ID_AUTOPILOT1, command, 0, p1, p2,
+                                0, 0, 0, 0, p7);
+    m_link->send(msg);
 }

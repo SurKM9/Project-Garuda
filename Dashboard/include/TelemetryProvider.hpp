@@ -10,6 +10,7 @@
 #include <QThread>
 #include <atomic>
 #include <memory>
+#include <QTimer>
 #include "TelemetryData.hpp"
 #include "SpscQueue.hpp"
 #include "MavlinkLink.hpp"
@@ -132,24 +133,14 @@ public:
     float longitude() const { return m_latest.longitude; }
 
     /**
-     * @brief Sends a command packet to the Simulator over UDP.
-     * @param type CommandType value cast to int (e.g. 1 = ARM, 99 = EMERGENCY_STOP).
-     * @param param Optional float parameter (e.g. target altitude for TAKEOFF).
-     * @see CommandPacket
+     * @brief Turns a Dashboard button into the MAVLink COMMAND_LONG(s) ArduPilot expects.
+     *
+     * ARM also switches to GUIDED first, because ArduCopter only accepts TAKEOFF in GUIDED.
+     * Fire-and-forget for now: the COMMAND_ACK is not checked yet.
+     * @param type CommandType value cast to int (QML can only pass plain ints).
+     * @param param Optional float parameter (target altitude in metres for TAKEOFF).
      */
     Q_INVOKABLE void sendCommand(int type, float param = 0.0f);
-
-    /**
-     * @brief Sets the IP address of the Simulator (drone) for outgoing command packets.
-     * @param ip IP address string (e.g. "127.0.0.1").
-     */
-    void setDroneIp(const QString& ip)  { m_droneIp = ip.toStdString(); }
-
-    /**
-     * @brief Sets the UDP port the Simulator listens on for commands.
-     * @param port Port number.
-     */
-    void setCommandPort(uint16_t port)  { m_commandPort = port; }
 
     /**
      * @brief Sets the UDP port this provider listens on for incoming telemetry.
@@ -284,14 +275,35 @@ private:
      */
     void onMavlinkMessage(const mavlink_message_t& msg);
 
+    /**
+     * @brief Sends a GCS HEARTBEAT; called every second by m_heartbeatTimer.
+     *
+     * ArduPilot uses it to know a ground station is connected (GCS failsafe), and
+     * MAVProxy learns our address from it. Silently skipped before start().
+     */
+    void sendHeartbeat();
+
+    /**
+     * @brief Packs and sends one COMMAND_LONG to the autopilot (sysid 1, compid 1).
+     *
+     * Only the parameters our buttons need are exposed; param3-6 are always 0.
+     * Must be called on the Qt main thread: it is the only sender, so no TX locking is needed.
+     * @param command MAV_CMD_* id.
+     * @param p1 param1 (e.g. 1 = arm / 0 = disarm, or base mode for DO_SET_MODE).
+     * @param p2 param2 (e.g. custom mode number, or the force-disarm magic value).
+     * @param p7 param7 (e.g. takeoff altitude in metres).
+     */
+    void sendCommandLong(uint16_t command, float p1 = 0, float p2 = 0, float p7 = 0);
+
     // {} zero-initialises the packets: without it every field holds garbage until its message arrives
     TelemetryPacket                 m_latest{};     ///< Shown values; Qt main thread only
     TelemetryPacket                 m_rxState{};    ///< Values being assembled; receive thread only
     SpscQueue<TelemetryPacket, 4>   m_queue;        ///< The only bridge between the two threads
     std::unique_ptr<MavlinkLink>    m_link;         ///< Created in start(), destroyed in stop(); after the members its callback uses
-    std::string                     m_droneIp{"127.0.0.1"};
-    uint16_t                        m_commandPort{5000};
-    uint16_t                        m_telemetryPort{5001};
+    uint16_t                        m_telemetryPort{14550};   ///< MAVProxy's default --out port
+    static constexpr uint8_t        kGcsSystemId = 255;       ///< Conventional GCS sysid; must differ from the vehicle's 1
+    static constexpr float          kForceArmDisarm = 21196.0f; ///< ArduPilot magic param2: disarm even while flying
+    QTimer                          m_heartbeatTimer{};       ///< Fires sendHeartbeat() at 1 Hz on the Qt main thread
 };
 
 #endif // TELEMETRYPROVIDER_HPP

@@ -75,6 +75,18 @@ public:
      */
     std::optional<sockaddr_in> peer() const;
 
+    /**
+     * @brief Sends one message to the peer as a single UDP datagram.
+     * @param msg  A packed message, e.g. from mavlink_msg_heartbeat_pack().
+     * @return false if no peer is known yet or the datagram could not be sent.
+     *
+     * Sent from the same socket that receives, so the vehicle sees replies coming
+     * from the port it already sends telemetry to. Garuda calls this only from the
+     * Qt main thread: the pack functions share a global sequence counter, so a
+     * single sending thread avoids races on it.
+     */
+    bool send(const mavlink_message_t& msg);
+
 private:
 
     void receiveLoop(std::stop_token stop);
